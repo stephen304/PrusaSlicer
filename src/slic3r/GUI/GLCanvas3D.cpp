@@ -4104,22 +4104,65 @@ void GLCanvas3D::on_mouse(wxMouseEvent& evt)
         m_mouse.position = pos.cast<double>();
 
         if (evt.RightUp() && m_mouse.is_start_position_2D_defined()) {
-            // forces camera target to be on the plane z = 0
             Camera& camera = wxGetApp().plater()->get_camera();
             if (std::abs(camera.get_dir_forward().dot(Vec3d::UnitZ())) > EPSILON) {
                 const Vec3d old_pos = camera.get_position();
                 const double old_distance = camera.get_distance();
                 const Vec3d old_target = camera.get_target();
                 const Linef3 ray(old_pos, old_target);
-                const Vec3d new_target = ray.intersect_plane(0.0);
-                const BoundingBoxf3 validation_box = camera.get_target_validation_box();
-                if (validation_box.contains(new_target)) {
-                    const double new_distance = (new_target - old_pos).norm();
-                    camera.set_target(new_target);
-                    camera.set_distance(new_distance);
-                    if (camera.get_type() == Camera::EType::Perspective)
-                        camera.set_zoom(camera.get_zoom() * old_distance / new_distance);
+
+                double best_t = std::numeric_limits<double>::max();
+                Vec3d  best_hit;
+                bool   hit_anything = false;
+
+                // Iterate rendered volumes (already instance + volume transformed)
+                for (const GLVolume* glv : m_volumes.volumes) {
+                    if (!glv->is_active())
+                        continue;
+
+                    // Fetch model volume + mesh
+                    const ModelObject* obj = m_model->objects[glv->object_idx()];
+                    const ModelVolume* mv  = obj->volumes[glv->volume_idx()];
+                    const TriangleMesh& mesh = mv->mesh();
+
+                    // Compose full world transform exactly like renderer does
+                    const Transform3d world_tr =
+                        glv->get_instance_transformation().get_matrix() *
+                        glv->get_volume_transformation().get_matrix();
+
+                    const Vec3f* vertices = mesh.vertices.data();
+                    const Vec3i* indices = mesh.indices.data();
+
+                    for (size_t i = 0; i < mesh.indices.size(); ++i) {
+                        Vec3d v0 = world_tr * vertices[indices[i][0]].cast<double>();
+                        Vec3d v1 = world_tr * vertices[indices[i][1]].cast<double>();
+                        Vec3d v2 = world_tr * vertices[indices[i][2]].cast<double>();
+
+                        double t;
+                        if (ray.intersect_triangle(v0, v1, v2, t)) {
+                            if (t > 0.0 && t < best_t) {
+                                best_t = t;
+                                best_hit = ray.point_at(t);
+                                hit_anything = true;
+                            }
+                        }
+                    }
                 }
+
+                if (hit_anything) {
+                    const BoundingBoxf3 validation_box = camera.get_target_validation_box();
+
+                    if (validation_box.contains(best_hit)) {
+                        const double new_distance = (best_hit - old_pos).norm();
+
+                        camera.set_target(best_hit);
+                        camera.set_distance(new_distance);
+
+                        if (camera.get_type() == Camera::EType::Perspective)
+                            camera.set_zoom(camera.get_zoom() * old_distance / new_distance);
+                    }
+                }
+                // if no hit, do nothing (no z=0 fallback)
             }
         }
 
